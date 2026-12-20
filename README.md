@@ -125,15 +125,24 @@ the keyword rules. Claude reads the collected official documents and keeps only:
 Each item gets a Korean "무엇이 바뀌었나 / 우리가 해야 할 일" explanation and a
 link to the official document it came from.
 
+Claude is reached in one of two ways:
+
+- **Claude Code CLI (no API key):** if `claude` is installed and signed in with a
+  Claude subscription, the tool runs `claude -p` with tools and MCP servers off.
+  Set `TECHDOC_CLAUDE_BIN` to point at a specific binary.
+- **Claude API:** `python -m pip install -e ".[claude]"` and set `ANTHROPIC_API_KEY`.
+  When a key is set, the API is used first.
+
 ```bash
-python -m pip install -e ".[claude]"
-export ANTHROPIC_API_KEY=...   # or use `ant auth login` with --summarizer claude
-techdoc-summary elasticsearch --from-version 8.16 --to-version 8.17
+techdoc-summary elasticsearch --from-version 8.19 --to-version 9.1
+techdoc-summary kafka --from-version 3.9 --to-version 4.1
 ```
+
+A run takes one to three minutes.
 
 `--summarizer` chooses the summarizer:
 
-- `auto` (default): Claude when `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set,
+- `auto` (default): Claude when an API key is set or the Claude Code CLI is found,
   otherwise the rule-based summary. If the Claude call fails, it prints a warning
   and falls back to the rule-based summary.
 - `claude`: always Claude; exits with an error if the call fails.

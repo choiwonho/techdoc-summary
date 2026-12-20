@@ -7,7 +7,7 @@ from typing import Optional
 
 from techdoc_summary.claude_summarizer import (
     ClaudeSummarizerUnavailable,
-    claude_credentials_configured,
+    claude_available,
     generate_claude_version_diff_report,
 )
 from techdoc_summary.renderer import write_reports
@@ -82,7 +82,7 @@ def _version_diff_report(
     summarizer: str,
 ):
     use_claude = summarizer == "claude" or (
-        summarizer == "auto" and claude_credentials_configured()
+        summarizer == "auto" and claude_available()
     )
     if use_claude:
         try:
@@ -136,8 +136,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help=(
             "How to summarize version comparison reports. auto uses Claude when "
-            "ANTHROPIC_API_KEY is set and falls back to the rule-based summary "
-            "otherwise; claude requires the Claude API; rule never calls it."
+            "ANTHROPIC_API_KEY is set or the Claude Code CLI is installed and "
+            "falls back to the rule-based summary otherwise; claude requires "
+            "Claude; rule never calls it."
         ),
     )
     return parser

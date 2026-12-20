@@ -163,3 +163,74 @@ def test_api_errors_raise_unavailable():
 
     with pytest.raises(ClaudeSummarizerUnavailable, match="401"):
         _report(ExplodingClient(PAYLOAD))
+
+
+def _cli_runner(stdout, calls, stderr=""):
+    def runner(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
+
+    return runner
+
+
+def _cli_report(backend):
+    return generate_claude_version_diff_report(
+        source_id="elasticsearch",
+        display_name="Elasticsearch",
+        from_version="8.16",
+        to_version="8.17",
+        documents=DOCUMENTS,
+        backend=backend,
+        generated_on=date(2026, 12, 20),
+    )
+
+
+def test_cli_backend_uses_subscription_cli_without_tools():
+    from techdoc_summary.claude_summarizer import ClaudeCliBackend
+
+    calls = []
+    stdout = json.dumps({"is_error": False, "structured_output": PAYLOAD})
+    report = _cli_report(ClaudeCliBackend("/bin/claude", runner=_cli_runner(stdout, calls)))
+
+    args, kwargs = calls[0]
+    assert args[:2] == ["/bin/claude", "-p"]
+    assert args[args.index("--model") + 1] == "claude-opus-5-5"
+    assert args[args.index("--tools") + 1] == ""
+    assert "--no-session-persistence" in args
+    schema = json.loads(args[args.index("--json-schema") + 1])
+    assert "items" in schema["properties"]
+    assert "_knn_search endpoint was removed" in kwargs["input"]
+    assert "깨지는 변경 1건" in render_markdown(report, language="ko")
+
+
+def test_cli_backend_reads_fenced_json_result():
+    from techdoc_summary.claude_summarizer import ClaudeCliBackend
+
+    stdout = json.dumps({"is_error": False, "result": "```json\n" + json.dumps(PAYLOAD) + "\n```"})
+    report = _cli_report(ClaudeCliBackend("/bin/claude", runner=_cli_runner(stdout, [])))
+    assert "설정·기본값 변경 1건" in render_markdown(report, language="ko")
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        json.dumps({"is_error": True, "result": "Not logged in"}),
+        "Error: something broke",
+    ],
+)
+def test_cli_backend_errors_raise_unavailable(stdout):
+    from techdoc_summary.claude_summarizer import ClaudeCliBackend
+
+    with pytest.raises(ClaudeSummarizerUnavailable):
+        _cli_report(ClaudeCliBackend("/bin/claude", runner=_cli_runner(stdout, [])))
+
+
+def test_default_backend_prefers_api_key_then_cli(monkeypatch):
+    from techdoc_summary import claude_summarizer as cs
+
+    with pytest.raises(ClaudeSummarizerUnavailable):
+        cs.default_backend()
+    monkeypatch.setattr(cs, "find_claude_cli", lambda: "/bin/claude")
+    assert isinstance(cs.default_backend(), cs.ClaudeCliBackend)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    assert isinstance(cs.default_backend(), cs.ClaudeApiBackend)

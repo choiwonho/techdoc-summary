@@ -9,8 +9,13 @@ to keep only two kinds of items:
 Each item gets a Korean "what changed / what we must do" explanation and the
 URL of the official document it came from.
 
-The ``anthropic`` package is optional. When it is missing, when no credentials
-are configured, or when the API call fails, callers fall back to the
+Two ways to reach Claude:
+
+- the Claude Code CLI (``claude -p``) signed in with a Claude subscription:
+  no API key needed
+- the Claude API through the ``anthropic`` package and ``ANTHROPIC_API_KEY``
+
+When neither is available, or the call fails, callers fall back to the
 rule-based ``version_reporter``.
 """
 
@@ -18,8 +23,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 from datetime import date
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 from techdoc_summary.models import SourceDocument, SummaryReport, SummarySection
 
@@ -27,6 +35,14 @@ from techdoc_summary.models import SourceDocument, SummaryReport, SummarySection
 CLAUDE_MODEL = "claude-opus-5-5"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_OUTPUT_TOKENS = 64000
+
+CLAUDE_CLI_CANDIDATES = (
+    "~/.local/bin/claude",
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+    "~/.claude/local/claude",
+)
+CLI_TIMEOUT_SECONDS = 900
 
 CATEGORY_BREAKING = "breaking"
 CATEGORY_CONFIG = "config"
@@ -69,26 +85,149 @@ def claude_credentials_configured() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
 
+def find_claude_cli() -> Optional[str]:
+    explicit = os.environ.get("TECHDOC_CLAUDE_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("claude")
+    if found:
+        return found
+    for candidate in CLAUDE_CLI_CANDIDATES:
+        path = Path(candidate).expanduser()
+        if path.exists():
+            return str(path)
+    return None
+
+
+def claude_available() -> bool:
+    return claude_credentials_configured() or find_claude_cli() is not None
+
+
+class ClaudeApiBackend:
+    """Claude API through the anthropic SDK (needs ANTHROPIC_API_KEY or similar)."""
+
+    def __init__(self, client: Any = None, model: str = CLAUDE_MODEL) -> None:
+        self.client = client
+        self.model = model
+
+    def ask(self, system: str, user: str, schema: dict) -> dict:
+        client = self.client or _default_client()
+        try:
+            with client.beta.messages.stream(
+                model=self.model,
+                max_tokens=MAX_OUTPUT_TOKENS,
+                betas=[FALLBACK_BETA],
+                fallbacks="default",
+                output_config={
+                    "effort": "medium",
+                    "format": {"type": "json_schema", "schema": schema},
+                },
+                system=system,
+                messages=[{"role": "user", "content": user}],
+            ) as stream:
+                response = stream.get_final_message()
+        except Exception as exc:  # anthropic.APIError, connection errors, auth errors
+            raise ClaudeSummarizerUnavailable(f"Claude API call failed: {exc}") from exc
+
+        if response.stop_reason == "refusal":
+            raise ClaudeSummarizerUnavailable("Claude declined to summarize these documents.")
+        if response.stop_reason == "max_tokens":
+            raise ClaudeSummarizerUnavailable("Claude response was cut off (max_tokens).")
+        text = "".join(block.text for block in response.content if block.type == "text")
+        return _parse_json(text)
+
+
+class ClaudeCliBackend:
+    """Claude Code CLI (`claude -p`) signed in with a Claude subscription: no API key.
+
+    Tools, MCP servers and session files are off; the documents go on stdin.
+    """
+
+    def __init__(
+        self,
+        binary: str,
+        model: str = CLAUDE_MODEL,
+        runner: Callable[..., Any] = subprocess.run,
+        timeout: int = CLI_TIMEOUT_SECONDS,
+    ) -> None:
+        self.binary = binary
+        self.model = model
+        self.runner = runner
+        self.timeout = timeout
+
+    def ask(self, system: str, user: str, schema: dict) -> dict:
+        args = [
+            self.binary,
+            "-p",
+            "--output-format",
+            "json",
+            "--json-schema",
+            json.dumps(schema),
+            "--system-prompt",
+            system,
+            "--model",
+            self.model,
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+        ]
+        try:
+            proc = self.runner(
+                args,
+                input=user,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                cwd=str(Path.home()),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ClaudeSummarizerUnavailable(f"Claude CLI call failed: {exc}") from exc
+
+        try:
+            out = json.loads(proc.stdout)
+        except (json.JSONDecodeError, TypeError) as exc:
+            detail = (proc.stderr or proc.stdout or "").strip()[:300]
+            raise ClaudeSummarizerUnavailable(f"Claude CLI output was not JSON: {detail}") from exc
+        if out.get("is_error"):
+            raise ClaudeSummarizerUnavailable(f"Claude CLI error: {str(out.get('result'))[:300]}")
+        data = out.get("structured_output")
+        if isinstance(data, dict):
+            return data
+        return _parse_json(str(out.get("result", "")))
+
+
+def default_backend() -> Any:
+    """API key first (explicit choice), otherwise the signed-in Claude Code CLI."""
+    if claude_credentials_configured():
+        return ClaudeApiBackend()
+    binary = find_claude_cli()
+    if binary:
+        return ClaudeCliBackend(binary)
+    raise ClaudeSummarizerUnavailable(
+        "No Claude access: set ANTHROPIC_API_KEY or install and sign in to Claude Code."
+    )
+
+
 def generate_claude_version_diff_report(
     source_id: str,
     display_name: str,
     from_version: str,
     to_version: str,
     documents: list[SourceDocument],
+    backend: Any = None,
     client: Any = None,
-    model: str = CLAUDE_MODEL,
     generated_on: Optional[date] = None,
 ) -> SummaryReport:
     documents = [document for document in documents if document.content.strip()]
     if not documents:
         raise ClaudeSummarizerUnavailable("No source documents to summarize.")
 
-    if client is None:
-        client = _default_client()
+    if backend is None:
+        backend = ClaudeApiBackend(client) if client is not None else default_backend()
 
     items, overview = _extract_items(
-        client=client,
-        model=model,
+        backend=backend,
         display_name=display_name,
         from_version=from_version,
         to_version=to_version,
@@ -121,9 +260,22 @@ def _default_client() -> Any:
     return anthropic.Anthropic()
 
 
+def _parse_json(text: str) -> dict:
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rsplit("```", 1)[0]
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ClaudeSummarizerUnavailable("Claude returned invalid JSON.") from exc
+    if not isinstance(data, dict):
+        raise ClaudeSummarizerUnavailable("Claude returned JSON that is not an object.")
+    return data
+
+
 def _extract_items(
-    client: Any,
-    model: str,
+    backend: Any,
     display_name: str,
     from_version: str,
     to_version: str,
@@ -132,42 +284,13 @@ def _extract_items(
     doc_ids = [f"doc-{index}" for index in range(1, len(documents) + 1)]
     url_by_id = {doc_id: document.url for doc_id, document in zip(doc_ids, documents)}
 
-    try:
-        with client.beta.messages.stream(
-            model=model,
-            max_tokens=MAX_OUTPUT_TOKENS,
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
-            output_config={
-                "effort": "medium",
-                "format": {"type": "json_schema", "schema": _output_schema(doc_ids)},
-            },
-            system=SYSTEM_PROMPT.format(
-                product=display_name, from_version=from_version, to_version=to_version
-            ),
-            messages=[
-                {
-                    "role": "user",
-                    "content": _documents_prompt(doc_ids, documents),
-                }
-            ],
-        ) as stream:
-            response = stream.get_final_message()
-    except ClaudeSummarizerUnavailable:
-        raise
-    except Exception as exc:  # anthropic.APIError, connection errors, auth errors
-        raise ClaudeSummarizerUnavailable(f"Claude API call failed: {exc}") from exc
-
-    if response.stop_reason == "refusal":
-        raise ClaudeSummarizerUnavailable("Claude declined to summarize these documents.")
-    if response.stop_reason == "max_tokens":
-        raise ClaudeSummarizerUnavailable("Claude response was cut off (max_tokens).")
-
-    text = "".join(block.text for block in response.content if block.type == "text")
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ClaudeSummarizerUnavailable("Claude returned invalid JSON.") from exc
+    payload = backend.ask(
+        SYSTEM_PROMPT.format(
+            product=display_name, from_version=from_version, to_version=to_version
+        ),
+        _documents_prompt(doc_ids, documents),
+        _output_schema(doc_ids),
+    )
 
     items: list[dict[str, str]] = []
     for raw in payload.get("items", []):
@@ -177,12 +300,12 @@ def _extract_items(
         items.append(
             {
                 "category": raw["category"],
-                "title": raw.get("title", "").strip(),
-                "version": raw.get("version", "").strip(),
-                "what_changed_ko": raw.get("what_changed_ko", "").strip(),
-                "action_ko": raw.get("action_ko", "").strip(),
-                "what_changed_en": raw.get("what_changed_en", "").strip(),
-                "action_en": raw.get("action_en", "").strip(),
+                "title": str(raw.get("title", "")).strip(),
+                "version": str(raw.get("version", "")).strip(),
+                "what_changed_ko": str(raw.get("what_changed_ko", "")).strip(),
+                "action_ko": str(raw.get("action_ko", "")).strip(),
+                "what_changed_en": str(raw.get("what_changed_en", "")).strip(),
+                "action_en": str(raw.get("action_en", "")).strip(),
                 "url": url,
             }
         )

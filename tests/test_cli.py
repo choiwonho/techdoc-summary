@@ -407,3 +407,13 @@ def test_rule_summarizer_never_calls_claude(tmp_path: Path, monkeypatch):
 
     assert main(VERSION_ARGS + ["--summarizer", "rule", "--output-dir", str(tmp_path)]) == 0
     assert calls == []
+
+
+def test_auto_summarizer_uses_claude_cli_without_api_key(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("techdoc_summary.claude_summarizer.find_claude_cli", lambda: "/bin/claude")
+    install_fake_version_report(monkeypatch)
+    calls = []
+    _install_fake_claude(monkeypatch, calls)
+
+    assert main(VERSION_ARGS + ["--output-dir", str(tmp_path)]) == 0
+    assert len(calls) == 1
