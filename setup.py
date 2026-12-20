@@ -10,6 +10,7 @@ setup(
     python_requires=">=3.9",
     extras_require={
         "dev": ["pytest>=8.0"],
+        "claude": ["anthropic>=0.125,<1"],
     },
     entry_points={
         "console_scripts": [
