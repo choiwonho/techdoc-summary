@@ -5,11 +5,18 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from techdoc_summary.claude_summarizer import (
+    ClaudeSummarizerUnavailable,
+    claude_credentials_configured,
+    generate_claude_version_diff_report,
+)
 from techdoc_summary.renderer import write_reports
 from techdoc_summary.sources import UnknownSourceError, available_sources, get_adapter
 from techdoc_summary.sources.http import DocumentFetchError
 from techdoc_summary.summarizer import summarize
 from techdoc_summary.version_reporter import generate_version_diff_report
+
+SUMMARIZER_CHOICES = ("auto", "claude", "rule")
 
 
 def run(source_id: str, output_dir: Optional[Path] = None) -> list[Path]:
@@ -27,8 +34,15 @@ def run_version_diff(
     from_version: str,
     to_version: str,
     output_dir: Optional[Path] = None,
+    summarizer: str = "auto",
 ) -> list[Path]:
-    return _run_one(source_id, output_dir, from_version=from_version, to_version=to_version)
+    return _run_one(
+        source_id,
+        output_dir,
+        from_version=from_version,
+        to_version=to_version,
+        summarizer=summarizer,
+    )
 
 
 def _run_one(
@@ -36,16 +50,18 @@ def _run_one(
     output_dir: Optional[Path] = None,
     from_version: Optional[str] = None,
     to_version: Optional[str] = None,
+    summarizer: str = "auto",
 ) -> list[Path]:
     adapter = get_adapter(source_id)
     if from_version and to_version and hasattr(adapter, "fetch_version_diff"):
         documents = adapter.fetch_version_diff(from_version, to_version)
-        report = generate_version_diff_report(
-            source_id=adapter.source_id,
-            display_name=adapter.display_name,
-            from_version=from_version,
-            to_version=to_version,
-            documents=documents,
+        report = _version_diff_report(
+            adapter.source_id,
+            adapter.display_name,
+            from_version,
+            to_version,
+            documents,
+            summarizer,
         )
     else:
         documents = adapter.fetch()
@@ -55,6 +71,40 @@ def _run_one(
             documents=documents,
         )
     return write_reports(report, output_dir or Path("reports"))
+
+
+def _version_diff_report(
+    source_id: str,
+    display_name: str,
+    from_version: str,
+    to_version: str,
+    documents: list,
+    summarizer: str,
+):
+    use_claude = summarizer == "claude" or (
+        summarizer == "auto" and claude_credentials_configured()
+    )
+    if use_claude:
+        try:
+            return generate_claude_version_diff_report(
+                source_id=source_id,
+                display_name=display_name,
+                from_version=from_version,
+                to_version=to_version,
+                documents=documents,
+            )
+        except ClaudeSummarizerUnavailable as exc:
+            if summarizer == "claude":
+                raise
+            print(f"Claude summarizer unavailable, using rule-based summary: {exc}", file=sys.stderr)
+
+    return generate_version_diff_report(
+        source_id=source_id,
+        display_name=display_name,
+        from_version=from_version,
+        to_version=to_version,
+        documents=documents,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -80,6 +130,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--to-version",
         help="Target version for a version comparison report.",
     )
+    parser.add_argument(
+        "--summarizer",
+        choices=SUMMARIZER_CHOICES,
+        default="auto",
+        help=(
+            "How to summarize version comparison reports. auto uses Claude when "
+            "ANTHROPIC_API_KEY is set and falls back to the rule-based summary "
+            "otherwise; claude requires the Claude API; rule never calls it."
+        ),
+    )
     return parser
 
 
@@ -100,13 +160,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.from_version,
                 args.to_version,
                 args.output_dir,
+                summarizer=args.summarizer,
             )
         else:
             paths = run(args.source, args.output_dir)
     except UnknownSourceError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    except (DocumentFetchError, ValueError) as exc:
+    except (DocumentFetchError, ClaudeSummarizerUnavailable, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

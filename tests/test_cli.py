@@ -194,14 +194,15 @@ def test_kafka_version_range_report_does_not_overwrite_generic_report(
         ]
     )
 
+    today = __import__("datetime").date.today().isoformat()
     assert exit_code == 0
     assert {path.name for path in generic_paths} == {
-        "kafka-2026-07-19.en.md",
-        "kafka-2026-07-19.ko.md",
+        f"kafka-{today}.en.md",
+        f"kafka-{today}.ko.md",
     }
-    assert (tmp_path / "kafka-2026-07-19.ko.md").exists()
+    assert (tmp_path / f"kafka-{today}.ko.md").exists()
     assert (tmp_path / "kafka-3.8-to-4.1-2026-07-19.ko.md").exists()
-    generic_markdown = (tmp_path / "kafka-2026-07-19.ko.md").read_text(encoding="utf-8")
+    generic_markdown = (tmp_path / f"kafka-{today}.ko.md").read_text(encoding="utf-8")
     diff_markdown = (tmp_path / "kafka-3.8-to-4.1-2026-07-19.ko.md").read_text(
         encoding="utf-8"
     )
@@ -327,3 +328,82 @@ def test_readme_contains_required_user_sections():
     assert "## Project Structure" in readme
     assert "## Usage" in readme
     assert "## Adding A New Adapter" in readme
+
+
+def _install_fake_claude(monkeypatch, calls, fail=False):
+    from techdoc_summary.claude_summarizer import ClaudeSummarizerUnavailable
+
+    def fake_claude_report(**kwargs):
+        calls.append(kwargs)
+        if fail:
+            raise ClaudeSummarizerUnavailable("no network")
+        return SummaryReport(
+            source_id=kwargs["source_id"],
+            display_name=kwargs["display_name"],
+            generated_on=__import__("datetime").date(2026, 12, 20),
+            sections=[SummarySection(title="Conclusion", body="- claude", body_ko="- 클로드 요약")],
+            source_links=[],
+            title_ko="Claude 리포트",
+            file_label="kafka-claude",
+        )
+
+    monkeypatch.setattr(
+        "techdoc_summary.cli.generate_claude_version_diff_report", fake_claude_report
+    )
+
+
+VERSION_ARGS = ["kafka", "--from-version", "3.8", "--to-version", "4.1"]
+
+
+def test_auto_summarizer_without_api_key_uses_rule_based(tmp_path: Path, monkeypatch):
+    install_fake_version_report(monkeypatch)
+    calls = []
+    _install_fake_claude(monkeypatch, calls)
+
+    assert main(VERSION_ARGS + ["--output-dir", str(tmp_path)]) == 0
+    assert calls == []
+    assert (tmp_path / "kafka-3.8-to-4.1-2026-07-19.ko.md").exists()
+
+
+def test_auto_summarizer_with_api_key_uses_claude(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    install_fake_version_report(monkeypatch)
+    calls = []
+    _install_fake_claude(monkeypatch, calls)
+
+    assert main(VERSION_ARGS + ["--output-dir", str(tmp_path)]) == 0
+    assert len(calls) == 1
+    assert "클로드 요약" in (tmp_path / "kafka-claude-2026-12-20.ko.md").read_text(encoding="utf-8")
+
+
+def test_auto_summarizer_falls_back_when_claude_fails(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    install_fake_version_report(monkeypatch)
+    calls = []
+    _install_fake_claude(monkeypatch, calls, fail=True)
+
+    assert main(VERSION_ARGS + ["--output-dir", str(tmp_path)]) == 0
+    assert "using rule-based summary" in capsys.readouterr().err
+    assert (tmp_path / "kafka-3.8-to-4.1-2026-07-19.ko.md").exists()
+
+
+def test_claude_summarizer_flag_reports_failure(tmp_path: Path, monkeypatch, capsys):
+    install_fake_version_report(monkeypatch)
+    calls = []
+    _install_fake_claude(monkeypatch, calls, fail=True)
+
+    exit_code = main(
+        VERSION_ARGS + ["--summarizer", "claude", "--output-dir", str(tmp_path)]
+    )
+    assert exit_code == 2
+    assert "no network" in capsys.readouterr().err
+
+
+def test_rule_summarizer_never_calls_claude(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    install_fake_version_report(monkeypatch)
+    calls = []
+    _install_fake_claude(monkeypatch, calls)
+
+    assert main(VERSION_ARGS + ["--summarizer", "rule", "--output-dir", str(tmp_path)]) == 0
+    assert calls == []

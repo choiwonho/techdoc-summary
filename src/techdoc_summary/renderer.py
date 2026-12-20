@@ -17,6 +17,7 @@ SECTION_TITLE_TRANSLATIONS = {
     "Must Check": "반드시 확인할 것",
     "Configuration Checklist": "설정 변경 체크리스트",
     "Release Highlights": "릴리즈별 주요 포인트",
+    "Configuration Changes": "설정·기본값 변경 사항",
 }
 
 BODY_TRANSLATIONS = {

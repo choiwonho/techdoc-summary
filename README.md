@@ -114,6 +114,31 @@ extracts high-signal change sentences locally, and writes a report focused on:
 - configuration checklist
 - source links
 
+### Claude summarizer for version reports
+
+Version range reports can be summarized by Claude (`claude-opus-5-5`) instead of
+the keyword rules. Claude reads the collected official documents and keeps only:
+
+- breaking changes (things that can stop working after the upgrade)
+- configuration changes (changed defaults, new/renamed/deprecated settings)
+
+Each item gets a Korean "무엇이 바뀌었나 / 우리가 해야 할 일" explanation and a
+link to the official document it came from.
+
+```bash
+python -m pip install -e ".[claude]"
+export ANTHROPIC_API_KEY=...   # or use `ant auth login` with --summarizer claude
+techdoc-summary elasticsearch --from-version 8.16 --to-version 8.17
+```
+
+`--summarizer` chooses the summarizer:
+
+- `auto` (default): Claude when `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set,
+  otherwise the rule-based summary. If the Claude call fails, it prints a warning
+  and falls back to the rule-based summary.
+- `claude`: always Claude; exits with an error if the call fails.
+- `rule`: never calls Claude.
+
 Run without installing the CLI command:
 
 ```bash
